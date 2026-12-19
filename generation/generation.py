@@ -1,12 +1,19 @@
+import argparse
 import os
 import random
 import re
+import shutil
 import numpy as np
 import glob
+import spglib
 from tqdm import tqdm
 from torch import as_tensor, multiprocessing as mp
 import ase.db
-from ase.spacegroup import get_spacegroup
+
+try:
+    from generation.compose_data import xrd2di
+except ImportError:
+    from compose_data import xrd2di
 
 WAVELENGTH_A1 = 1.54056  # Cu K-alpha1 
 WAVELENGTH_A2 = 1.54439  # Cu K-alpha2 
@@ -248,7 +255,14 @@ except FileNotFoundError:
     exit()
 
 
-def process_atoms_row(row, hkl_info=_hkl_info, x_step=0.01, save_path=None, apply_preferred_orientation=False):
+def _extract_mpid(row):
+    mpid_raw = row.key_value_pairs.get('mpid')
+    if isinstance(mpid_raw, str) and mpid_raw:
+        return mpid_raw[:-4] if mpid_raw.endswith('.cif') else mpid_raw
+    return str(row.id)
+
+
+def process_atoms_row(row, hkl_info=_hkl_info, x_step=0.01, save_path=None, apply_preferred_orientation=False, convert_d_spacing=False):
     try:
         hkl_info = hkl_info.numpy()
         atoms = row.toatoms()
@@ -264,8 +278,13 @@ def process_atoms_row(row, hkl_info=_hkl_info, x_step=0.01, save_path=None, appl
         cell_gamma = np.deg2rad(cell_gamma_deg)
 
         try:
-            sg = get_spacegroup(atoms, symprec=1e-5) 
-            space_group = sg.no
+            dataset = spglib.get_symmetry_dataset(
+                (atoms.cell.array, atoms.get_scaled_positions(), atoms.get_atomic_numbers()),
+                symprec=1e-5,
+            )
+            if dataset is None:
+                return f"Failed: ID {row.id} "
+            space_group = int(dataset.number if hasattr(dataset, 'number') else dataset['number'])
         except Exception:
             return f"Failed: ID {row.id} "
         
@@ -378,6 +397,7 @@ def process_atoms_row(row, hkl_info=_hkl_info, x_step=0.01, save_path=None, appl
                        (0.0, 0.0, 0.01), (0.0, 0.0, random.uniform(0.001, 0.1))]
         # peak_shapes = [(0.05, -0.06, 0.07)]
         
+        base_name = f"ID_{_extract_mpid(row)}"
         XRDs = []
         for peak_shape_idx, (U, V, W) in enumerate(peak_shapes):
             tan_theta = np.tan(np.deg2rad(xy_merge[:, 0]) / 2)
@@ -427,14 +447,18 @@ def process_atoms_row(row, hkl_info=_hkl_info, x_step=0.01, save_path=None, appl
                 
                 labels7 = int(crystal_system) - 1
                 labels230 = int(space_group) - 1
+                sample_name = f'{base_name}_{peak_shape_idx}_{noise_idx}'
                 
                 if save_path:
-                    base_name = f"ID_{row.key_value_pairs.get('mpid')[:-4]}"
-                    name = os.path.join(save_path, f'{base_name}_{peak_shape_idx}_{noise_idx}.npy')
+                    name = os.path.join(save_path, f'{sample_name}.npy')
                     os.makedirs(os.path.dirname(name), exist_ok=True)
                     np.save(name, {'features': final_features, 'labels7': labels7, 'labels230': labels230})
                 
-                XRDs.append((final_features, labels7, labels230))
+                if convert_d_spacing:
+                    d_features = xrd2di(final_features).astype(np.float32)
+                    XRDs.append((sample_name, d_features, labels7, labels230))
+                else:
+                    XRDs.append((final_features, labels7, labels230))
                 
                 if peak_shape_idx == 2:
                     break
@@ -450,48 +474,126 @@ def process_atoms_row(row, hkl_info=_hkl_info, x_step=0.01, save_path=None, appl
 def star(args):
     return process_atoms_row(**args)
 
-def generate_from_ase_db(db_path, save_dir, apply_preferred_orientation=False):
+def generate_from_ase_db(db_path, save_dir=None, apply_preferred_orientation=False, output_npz=None, tmp_npz=None, num_workers=None, limit=None):
     if not os.path.exists(db_path):
         print(f"can not find '{db_path}' ")
         return
 
-    os.makedirs(save_dir, exist_ok=True)
+    if save_dir:
+        os.makedirs(save_dir, exist_ok=True)
     
     db = ase.db.connect(db_path)
     
     rows_to_process = []
-    for row in tqdm(db.select()):
-        check_file = os.path.join(save_dir, f'ID_{row.id}_3_1.npy')
-        if not os.path.exists(check_file):
-            rows_to_process.append(row)
+    for row in tqdm(db.select(), total=len(db), desc="Loading DB rows"):
+        if save_dir:
+            base_name = f"ID_{_extract_mpid(row)}"
+            check_file = os.path.join(save_dir, f'{base_name}_3_1.npy')
+            if os.path.exists(check_file):
+                continue
+        rows_to_process.append(row)
+        if limit and len(rows_to_process) >= limit:
+            break
 
     if not rows_to_process:
         print("done")
         return
 
-    num_workers = min(os.cpu_count(), 16) 
+    workers = num_workers or min(os.cpu_count() or 1, 16)
+    convert_d_spacing = bool(output_npz)
     
-    with mp.Pool(num_workers) as pool:
-        args = [dict(row=row, save_path=save_dir, apply_preferred_orientation=apply_preferred_orientation) for row in rows_to_process]
+    with mp.Pool(workers) as pool:
+        args = [
+            dict(
+                row=row,
+                save_path=save_dir,
+                apply_preferred_orientation=apply_preferred_orientation,
+                convert_d_spacing=convert_d_spacing,
+            )
+            for row in rows_to_process
+        ]
         
-        desc = f'from {os.path.basename(db_path)} generate ({len(rows_to_process)}, use {num_workers} cores)'
+        desc = f'from {os.path.basename(db_path)} generate ({len(rows_to_process)}, use {workers} cores)'
         
-        results = list(tqdm(pool.imap_unordered(star, args), total=len(args), desc=desc))
-    
-    success_count = sum(1 for r in results if isinstance(r, str) and r.startswith("Success"))
-    failed_count = len(results) - success_count
+        if output_npz:
+            max_samples = len(rows_to_process) * 7
+            names_array = np.empty(max_samples, dtype='<U30')
+            features_array = np.empty((max_samples, 5000), dtype=np.float32)
+            labels7_array = np.empty(max_samples, dtype=np.int16)
+            labels230_array = np.empty(max_samples, dtype=np.int16)
+            write_idx = 0
+            success_count = 0
+            failed_examples = []
+
+            for res in tqdm(pool.imap_unordered(star, args, chunksize=16), total=len(args), desc=desc):
+                if isinstance(res, list):
+                    success_count += 1
+                    for sample_name, d_features, l7, l230 in res:
+                        names_array[write_idx] = sample_name
+                        features_array[write_idx] = d_features
+                        labels7_array[write_idx] = l7
+                        labels230_array[write_idx] = l230
+                        write_idx += 1
+                else:
+                    if len(failed_examples) < 5:
+                        failed_examples.append(res)
+
+            failed_count = len(args) - success_count
+            names_array = names_array[:write_idx]
+            features_array = features_array[:write_idx]
+            labels7_array = labels7_array[:write_idx]
+            labels230_array = labels230_array[:write_idx]
+
+            write_path = tmp_npz or output_npz
+            os.makedirs(os.path.dirname(os.path.abspath(write_path)), exist_ok=True)
+            print(f"Saving {write_idx} simulated patterns to {write_path} ...")
+            np.savez_compressed(
+                write_path,
+                names=names_array,
+                features=features_array,
+                labels7=labels7_array,
+                labels230=labels230_array,
+            )
+            if tmp_npz and os.path.abspath(tmp_npz) != os.path.abspath(output_npz):
+                os.makedirs(os.path.dirname(os.path.abspath(output_npz)), exist_ok=True)
+                shutil.copy2(tmp_npz, output_npz)
+            print(f"Saved: {output_npz}")
+        else:
+            results = list(tqdm(pool.imap_unordered(star, args, chunksize=16), total=len(args), desc=desc))
+            success_count = sum(1 for r in results if isinstance(r, str) and r.startswith("Success"))
+            failed_count = len(results) - success_count
+            failed_examples = [r for r in results if isinstance(r, str) and r.startswith("Failed")][:5]
+
     print(f"\nsuccess: {success_count}, fail: {failed_count}")
     
     if failed_count > 0:
         print("fail example:")
-        fail_examples = [r for r in results if isinstance(r, str) and r.startswith("Failed")][:5]
-        for example in fail_examples:
+        for example in failed_examples:
             print(f"- {example}")
 
 if __name__ == '__main__':
+    repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    parser = argparse.ArgumentParser(description="Generate simulated pXRD patterns from ASE MP_selected.db.")
+    parser.add_argument('--db-path', default=os.path.join(repo_root, 'data', 'MP_selected.db'))
+    parser.add_argument('--save-dir', default=None)
+    parser.add_argument('--output-npz', default=os.path.join(repo_root, 'simulated_xrd_7.npz'))
+    parser.add_argument('--tmp-npz', default='/tmp/simulated_xrd_7.npz')
+    parser.add_argument('--workers', type=int, default=min(os.cpu_count() or 1, 56))
+    parser.add_argument('--limit', type=int, default=None)
+    parser.add_argument('--no-preferred-orientation', action='store_true')
+    cli_args = parser.parse_args()
 
-    ASE_DATABASE_FILE = '../../CrystDB/MP_selected.db' 
-    
-    OUTPUT_SAVE_DIR = f'{os.path.dirname(__file__)}/Generated/XRDs_from_ASE' 
+    save_dir = cli_args.save_dir
+    output_npz = cli_args.output_npz
+    if save_dir and output_npz == os.path.join(repo_root, 'simulated_xrd_7.npz'):
+        output_npz = None
 
-    generate_from_ase_db(db_path=ASE_DATABASE_FILE, save_dir=OUTPUT_SAVE_DIR, apply_preferred_orientation=True)
+    generate_from_ase_db(
+        db_path=cli_args.db_path,
+        save_dir=save_dir,
+        apply_preferred_orientation=not cli_args.no_preferred_orientation,
+        output_npz=output_npz,
+        tmp_npz=cli_args.tmp_npz if output_npz else None,
+        num_workers=cli_args.workers,
+        limit=cli_args.limit,
+    )

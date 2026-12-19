@@ -1,3 +1,4 @@
+import argparse
 from dataclasses import dataclass
 import json
 import os
@@ -10,9 +11,16 @@ import torch
 import torch.nn.functional as F
 import torch.nn as nn
 from torch.utils.data import random_split
-from models import NewNet, PatchTST, PhyNetCNN
+from models import NewNet, PhyNetCNN
 from models import NoPoolCNN
-from models.modules.losses import edl_digamma_loss
+try:
+    from models import PatchTST
+except ImportError:
+    PatchTST = None
+try:
+    from models.modules.losses import edl_digamma_loss
+except ImportError:
+    edl_digamma_loss = None
 from utils.ASEDataset import ASEDataset
 from utils.CristalDataset import CristalDataset
 from utils.HybridFeatureDataset import HybridFeatureDataset
@@ -179,8 +187,9 @@ def get_dataloader(datapath='simulated_xrd.npz', batch_size=32, num_workers=8):
     return train_loader, test_loader
 
 
-def augment_one_shot_classes(intensities, labels, length=5000):
-    augment = data_augmentation(settings = (0, 1, length, 230, 'cuda:1', 0.8, 32), 
+def augment_one_shot_classes(intensities, labels, length=5000, device=None):
+    aug_device = device or ("cuda" if torch.cuda.is_available() else "cpu")
+    augment = data_augmentation(settings = (0, 1, length, 230, aug_device, 0.8, 32), 
                                 settings_aug = (50, 10, 0.1, 0.2, 0.2))
     class_counts = Counter(labels)
     one_shot_classes = {label for label, count in class_counts.items() if count == 1}
@@ -197,7 +206,7 @@ def augment_one_shot_classes(intensities, labels, length=5000):
             original_intensity = torch.tensor(intensities[i], dtype=torch.float32)
             
             augmented_intensity = augment.forward(original_intensity)
-            augmented_intensity = np.clip(augmented_intensity, 0, None)
+            augmented_intensity = np.clip(augmented_intensity.detach().cpu().numpy(), 0, None)
             
             new_intensities.append(augmented_intensity)
             new_labels.append(label)
@@ -269,8 +278,9 @@ def get_rruff_dataloader(data_path='rruff_xrd.npz', batch_size=32 , num_workers=
     train_dataset = Subset(dataset, train_indices)
     test_dataset = Subset(dataset, test_indices)
     # hybrid_train_dataset = HybridFeatureDataset(train_dataset, d_grid)
+    aug_device = "cuda" if torch.cuda.is_available() else "cpu"
     hybrid_train_dataset = HybridFeatureDataset(train_dataset, d_grid, 
-                                                transform=data_augmentation(settings = (train_indices, 1, 8500, 230, 'cuda', 0.8, batch_size), 
+                                                transform=data_augmentation(settings = (train_indices, 1, 8500, 230, aug_device, 0.8, batch_size), 
                                                                             settings_aug = (50, 5, 0.1, 0.2, 0.2)))
     hybrid_test_dataset = HybridFeatureDataset(test_dataset, d_grid)
     
@@ -303,17 +313,51 @@ def plot_history(history, save_path):
     plt.close()
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Train DFUN (PhyNetCNN) on simulated, opXRD, or RRUFF datasets.")
+    parser.add_argument("--dataset", choices=["experiment", "simulated", "rruff"], default="experiment")
+    parser.add_argument("--data-path", default=None)
+    parser.add_argument("--epochs", type=int, default=300)
+    parser.add_argument("--batch-size", type=int, default=32)
+    parser.add_argument("--lr", type=float, default=5e-4)
+    parser.add_argument("--loss", choices=["ce", "fls"], default="ce")
+    parser.add_argument("--num-workers", type=int, default=min(os.cpu_count() or 0, 8))
+    parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
+    parser.add_argument("--save-dir", default="./training_results/ablation")
+    parser.add_argument("--run-name", default="ablation4")
+    parser.add_argument("--early-stop-patience", type=int, default=5)
+    parser.add_argument("--uncertainty", action="store_true")
+    cli_args = parser.parse_args()
+
+    if cli_args.uncertainty and edl_digamma_loss is None:
+        raise ImportError("models.modules.losses.edl_digamma_loss is not available in this repository.")
+
     CONFIG = {
-    "DEVICE": "cuda" if torch.cuda.is_available() else "cpu",
-    "EPOCHS": 300,
-    "LEARNING_RATE": 5e-4,
-    "UNCERTAINTY": False, 
+        "DEVICE": cli_args.device,
+        "EPOCHS": cli_args.epochs,
+        "LEARNING_RATE": cli_args.lr,
+        "UNCERTAINTY": cli_args.uncertainty,
     }
 
+    default_paths = {
+        "experiment": "experiment_xrd.npz",
+        "simulated": "simulated_xrd_7.npz",
+        "rruff": "rruff_xrd.npz",
+    }
+    data_path = cli_args.data_path or default_paths[cli_args.dataset]
+
     label_weights = torch.tensor(1)
-    # train_loader, test_loader = get_dataloader(datapath='simulated_xrd_7.npz', num_workers=20)
-    train_loader, test_loader, label_weights = get_experiment_dataloader(num_workers=20)
-    # train_loader, test_loader = get_rruff_dataloader(num_workers=20)
+    if cli_args.dataset == "simulated":
+        train_loader, test_loader = get_dataloader(
+            datapath=data_path, batch_size=cli_args.batch_size, num_workers=cli_args.num_workers
+        )
+    elif cli_args.dataset == "rruff":
+        train_loader, test_loader = get_rruff_dataloader(
+            data_path=data_path, batch_size=cli_args.batch_size, num_workers=cli_args.num_workers
+        )
+    else:
+        train_loader, test_loader, label_weights = get_experiment_dataloader(
+            data_path=data_path, batch_size=cli_args.batch_size, num_workers=cli_args.num_workers
+        )
 
     # model = PhyNetCNN.Model().to(CONFIG['DEVICE'])
     @dataclass
@@ -327,16 +371,17 @@ if __name__ == "__main__":
     model = PhyNetCNN.Model().to(CONFIG['DEVICE'])
 
 
-    criterion = nn.CrossEntropyLoss()
-    
-    # criterion = FocalLossWithLabelSmoothing()
+    if cli_args.loss == "fls":
+        criterion = FocalLossWithLabelSmoothing()
+    else:
+        criterion = nn.CrossEntropyLoss()
     # criterion = StandardFocalLoss(gamma=2.0)
     optimizer = optim.AdamW(model.parameters(), lr=CONFIG['LEARNING_RATE'], weight_decay=1e-3)
     # scheduler = ReduceLROnPlateau(optimizer, 'min', factor=0.1, patience=2, verbose=True)
 
-    SAVE_DIR = "./training_results/ablation"
+    SAVE_DIR = cli_args.save_dir
     os.makedirs(SAVE_DIR, exist_ok=True)
-    HISTORY_PATH = os.path.join(SAVE_DIR, "ablation4_acc.json")
+    HISTORY_PATH = os.path.join(SAVE_DIR, f"{cli_args.run_name}_acc.json")
 
     history = {
         'train_loss': [],
@@ -380,7 +425,7 @@ if __name__ == "__main__":
         if test_loss < best_test_loss:
             early_stop = 0
             best_test_loss = test_loss
-            best_model_path = os.path.join(SAVE_DIR, "ablation4_model.pth")
+            best_model_path = os.path.join(SAVE_DIR, f"{cli_args.run_name}_model.pth")
             torch.save(model.state_dict(), best_model_path)
             print(f"    -> saved: {best_model_path}")
         # if test_acc > best_test_acc:
@@ -389,8 +434,8 @@ if __name__ == "__main__":
         #     best_model_path = os.path.join(SAVE_DIR, "ablation4_model.pth")
         #     torch.save(model.state_dict(), best_model_path)
         #     print(f"    -> saved: {best_model_path}")
-        if early_stop >= 5:
+        if early_stop >= cli_args.early_stop_patience:
             break
 
-    plot_path = os.path.join(SAVE_DIR, "ablation4_curves.png")
+    plot_path = os.path.join(SAVE_DIR, f"{cli_args.run_name}_curves.png")
     plot_history(history, plot_path)
