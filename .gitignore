@@ -5,3 +5,7 @@ __pycache__/
 # Generated / downloaded datasets
 *.db
 *.npz
+
+# Training and reproduction outputs
+reproduction_outputs/
+training_results/
